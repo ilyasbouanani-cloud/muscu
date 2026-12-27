@@ -9,8 +9,8 @@
 var KEY = 'suivi-muscu-v1';
 var START_DATE = '2026-11-28';
 var TYPES = {
-  halt: { label: 'Haltères', unit: 'par haltère' },
-  cote: { label: 'Barre ou machine', unit: 'par côté' },
+  halt: { label: 'Haltères', unit: 'au total' },
+  cote: { label: 'Barre ou machine', unit: 'au total' },
   corps: { label: 'Poids du corps', unit: '' },
   cardio: { label: 'Vitesse et temps (cardio)', unit: '' }
 };
@@ -110,11 +110,12 @@ function seed() {
   E(p, 'Biceps devant la salle de massage', 'cote', 35);
   E(p, 'Avant-bras', 'cote', 15);
 
-  return { version: 4, created: todayISO(), lastExport: null, parts: parts, exercises: exs, logs: [], weights: [] };
+  return normalize({ version: 4, created: todayISO(), lastExport: null, parts: parts, exercises: exs, logs: [], weights: [] });
 }
 
 /* ---------- Stockage ---------- */
 var S;
+var sync = null;
 function migrateV2(o) {
   // « Cable tower, dos à la machine » appartient au parcours Triceps (pas « face à la machine »).
   var dos = o.exercises.find(function (e) { return e.name === 'Cable tower, dos à la machine' && !e.group; });
@@ -138,6 +139,24 @@ function migrateV3(o) {
       note: 'Note d\u2019origine : « 3 exos × 3 »', group: 'Échauffement', sets: 4, reps: 10, weightDate: START_DATE, order: i - 1 });
   }
 }
+function dbl(x) { return Math.round(x * 200) / 100; }
+function migrateV5(o) {
+  // V5 : tous les poids deviennent des poids TOTAUX (haltères et côtés additionnés, × 2).
+  var ids = {};
+  o.exercises.forEach(function (e) {
+    if (e.type !== 'halt' && e.type !== 'cote') return;
+    ids[e.id] = true;
+    if (e.weight != null) e.weight = dbl(e.weight);
+    e.values = (e.values || []).map(dbl);
+    if (e.startText) {
+      e.startText = e.startText.replace(/(\d+(?:[.,]\d+)?)(\s*kg)/g, function (m, n, k) { return fmtN(dbl(parseFloat(n.replace(',', '.')))) + k; })
+        .replace(/par côté|par haltère/g, 'au total');
+    }
+  });
+  o.logs.forEach(function (l) {
+    if (ids[l.exId]) l.sets.forEach(function (st) { if (st.w != null) st.w = dbl(st.w); });
+  });
+}
 function normalize(o) {
   o.parts = o.parts || []; o.exercises = o.exercises || []; o.logs = o.logs || []; o.weights = o.weights || [];
   o.exercises.forEach(function (e) {
@@ -152,6 +171,7 @@ function normalize(o) {
   if ((o.version || 1) < 2) { migrateV2(o); o.version = 2; }
   if (o.version < 3) { migrateV3(o); o.version = 3; }
   if (o.version < 4) { o.version = 4; }
+  if (o.version < 5) { migrateV5(o); o.version = 5; }
   return o;
 }
 function load() {
@@ -174,6 +194,7 @@ function load() {
 function save() {
   try { localStorage.setItem(KEY, JSON.stringify(S)); }
   catch (e) { toast('⚠️ Enregistrement impossible (stockage plein ou bloqué)'); }
+  scheduleSync();
 }
 
 /* ---------- Accès aux données ---------- */
@@ -249,6 +270,7 @@ function metricNote(e) {
   if (e.type === 'cardio') return cardioKind(e) === 'speed' ? 'Vitesse la plus élevée de chaque séance, en km/h.' : 'Durée totale de chaque séance, en minutes.';
   return 'Poids le plus lourd de chaque séance, en kg ' + unitOf(e) + '.';
 }
+function totalHint(e) { return e.type === 'halt' ? 'les deux haltères additionnés' : 'les deux côtés additionnés'; }
 function typeLabel(e) {
   if (e.type === 'corps') return 'poids du corps';
   if (e.type === 'cardio') return 'vitesse et temps';
@@ -382,11 +404,16 @@ function renderGroups(pid, rowFn, manage) {
 }
 
 function backupDue() {
+  if (sync) return !!sync.error || (!!sync.dirty && Date.now() - (sync.lastOk || 0) > 3 * 86400000);
   if (S.logs.length < 3) return false;
   if (!S.lastExport) return true;
   return (Date.now() - Date.parse(S.lastExport)) > 14 * 86400000;
 }
 
+function backupWarn() {
+  if (sync) return '<div class="warn">⚠️ La sauvegarde automatique ne fonctionne pas pour l\u2019instant. Ouvre « Données » pour voir pourquoi.</div>';
+  return '<div class="warn">💾 Pas de sauvegarde récente. Une touche suffit :<button class="btn small" data-action="export-json">Sauvegarder maintenant</button></div>';
+}
 function daysAgo(iso) {
   var n = Math.round((Date.parse(todayISO() + 'T12:00:00') - Date.parse(iso + 'T12:00:00')) / 86400000);
   if (n <= 0) return 'aujourd\u2019hui';
@@ -400,6 +427,46 @@ function lastDateOfPart(pid) {
   var best = null;
   exsOf(pid).forEach(function (e) { logsOf(e.id).forEach(function (l) { if (!best || l.date > best) best = l.date; }); });
   return best;
+}
+function topLow() {
+  var all = S.exercises.map(function (e) {
+    var ls = logsOf(e.id);
+    return { e: e, n: ls.length, last: ls.length ? ls[ls.length - 1].date : '' };
+  }).filter(function (x) { return x.n > 0; });
+  all.sort(function (a, b) { return b.n - a.n || (a.last < b.last ? 1 : a.last > b.last ? -1 : 0); });
+  var top = all.slice(0, 3);
+  var low = all.slice(3).sort(function (a, b) { return a.n - b.n || (a.last < b.last ? -1 : a.last > b.last ? 1 : 0); }).slice(0, 3);
+  return { top: top, low: low };
+}
+function vExoStats() {
+  var t = topLow();
+  if (!t.top.length) return '';
+  function row(x) {
+    var p = partById(x.e.partId);
+    return '<div class="statrow"><span><b>' + esc(x.e.name) + '</b><small>' + esc(p ? p.name : '') + '</small></span><span class="cnt">' + x.n + (x.n > 1 ? ' séances' : ' séance') + '</span></div>';
+  }
+  var h = '<section class="card"><h3>🏆 Mes exercices</h3><p class="muted">D\u2019après le nombre de séances enregistrées.</p><h4>Les plus faits</h4>' + t.top.map(row).join('');
+  if (t.low.length) h += '<h4>Les moins faits</h4>' + t.low.map(row).join('');
+  return h + '</section>';
+}
+function bestGain() {
+  var best = null;
+  S.exercises.forEach(function (e) {
+    if (e.type !== 'halt' && e.type !== 'cote') return;
+    var st = stats(e);
+    if (st.pts.length < 2) return;
+    var f = st.pts[0].v, l = st.pts[st.pts.length - 1].v;
+    if (!(f > 0) || l <= f) return;
+    var pct = (l - f) / f * 100;
+    if (!best || pct > best.pct) best = { e: e, from: f, to: l, pct: pct, since: st.pts[0].date };
+  });
+  return best;
+}
+function bravoHTML() {
+  var b = bestGain();
+  if (!b) return '';
+  return '<div class="bravo">🎉 <b>Bravo !</b> Tu t\u2019es amélioré sur « ' + esc(b.e.name) + ' » en augmentant le poids à <b>' + fmtN(b.to) + ' kg</b>' +
+    '<span>+' + Math.round(b.pct) + ' % depuis le ' + fmtDate(b.since) + ' (' + fmtN(b.from) + ' kg au départ)</span></div>';
 }
 function suggestParts() {
   return parts().filter(function (p) { return exsOf(p.id).length; })
@@ -438,7 +505,7 @@ function vHome() {
     h += '<p class="muted">Aucune séance enregistrée pour l\u2019instant. Commence par « Saisir ».</p>';
   }
   h += '</section>';
-  if (backupDue()) h += '<div class="warn">💾 Pas de sauvegarde récente. Une touche suffit :<button class="btn small" data-action="export-json">Sauvegarder maintenant</button></div>';
+  if (backupDue()) h += backupWarn();
   var sg = suggestParts();
   if (sg.length) {
     h += '<section class="card"><h3>💡 À faire aujourd\u2019hui</h3><p class="muted">Les 2 parties du corps que tu as faites il y a le plus longtemps.</p>' +
@@ -447,6 +514,7 @@ function vHome() {
           '<small>' + (x.last ? 'Dernière fois : ' + fmtDate(x.last) + ' (' + daysAgo(x.last) + ')' : 'Jamais faite') + '</small></span><span class="plus">›</span></button>';
       }).join('') + '</section>';
   }
+  h += vExoStats();
   h += vWeightCard();
   h += '<div class="homegrid">' +
     '<button data-action="tab" data-id="exos"><span class="ico">🏋️</span>Exercices</button>' +
@@ -467,7 +535,7 @@ function vSaisie() {
   if (!ui.partId || !partById(ui.partId)) ui.partId = ps[0].id;
   var day = S.logs.filter(function (l) { return l.date === ui.date; });
   var h = '';
-  if (backupDue()) h += '<div class="warn">💾 Pas de sauvegarde récente. Une touche suffit :<button class="btn small" data-action="export-json">Sauvegarder maintenant</button></div>';
+  if (backupDue()) h += backupWarn();
   h += '<section class="card"><label class="field"><span>Date de la séance</span><input type="date" id="dayDate" value="' + esc(ui.date) + '"></label>' + weightField() +
     '<p class="muted">' + (day.length ? day.length + ' exercice' + (day.length > 1 ? 's' : '') + ' enregistré' + (day.length > 1 ? 's' : '') + ' ce jour-là' : 'Aucun exercice enregistré à cette date') + '</p></section>';
   h += '<div class="pills">' + ps.map(function (p) {
@@ -485,7 +553,6 @@ function vSaisie() {
       '<span class="row-end">' + (l ? '<span class="done">✓ ' + countLabel(e, l.sets.length) + '</span>' : '<span class="plus">＋</span>') +
       '<button class="icon" data-action="open-detail" data-id="' + e.id + '" aria-label="Historique et progression">📈</button></span></div>';
   }, false);
-  h += '<button class="btn" data-action="new-ex" data-id="' + p.id + '">＋ Ajouter un exercice à « ' + esc(p.name) + ' »</button>';
   return h;
 }
 
@@ -563,7 +630,7 @@ function vSessions() {
   return h;
 }
 function vProgression() {
-  var h = '<button class="btn small" data-action="prog-back">← Progrès</button>';
+  var h = '<button class="btn small" data-action="prog-back">← Progrès</button>' + bravoHTML();
   parts().forEach(function (p) {
     var last = lastDateOfPart(p.id);
     var open = !!last && !!ui.progOpen[p.id];
@@ -586,7 +653,7 @@ function vProg() {
   if (ui.progView === 'sessions') return vSessions();
   if (ui.progView === 'progression') return vProgression();
   var dates = uniqDates();
-  return '<div class="tiles two"><div class="tile"><b>' + dates.length + '</b><span>séance' + (dates.length > 1 ? 's' : '') + '</span></div>' +
+  return bravoHTML() + '<div class="tiles two"><div class="tile"><b>' + dates.length + '</b><span>séance' + (dates.length > 1 ? 's' : '') + '</span></div>' +
     '<div class="tile"><b>' + (dates.length ? fmtDate(dates[0]).slice(0, 5) : '—') + '</b><span>dernière séance</span></div></div>' +
     '<button class="bigbtn" data-action="prog-sessions"><span class="ico">🕘</span><span><b>Dernières séances</b><small>L\u2019historique, séance par séance</small></span></button>' +
     '<button class="bigbtn" data-action="prog-progression"><span class="ico">📈</span><span><b>Progression</b><small>Poids et graphiques, par partie du corps</small></span></button>';
@@ -594,9 +661,10 @@ function vProg() {
 
 function vData() {
   var h = '<section class="card"><h3>Où sont mes données ?</h3>' +
-    '<p>Elles restent sur cet iPhone, dans l\u2019application. Aucun compte, rien n\u2019est envoyé sur Internet.</p>' +
+    (sync ? '<p>Elles restent sur cet iPhone et sont copiées automatiquement dans ton dépôt GitHub privé.</p>' : '<p>Elles restent sur cet iPhone, dans l\u2019application. Aucun compte, rien n\u2019est envoyé sur Internet.</p>') +
     '<div class="warn">⚠️ Utilise toujours l\u2019icône <b>Muscu</b> de ton écran d\u2019accueil. Les données saisies dans Safari ne sont pas partagées avec l\u2019icône de l\u2019écran d\u2019accueil.</div>' +
     '<p class="muted">' + S.logs.length + ' exercice' + (S.logs.length > 1 ? 's' : '') + ' enregistré' + (S.logs.length > 1 ? 's' : '') + ' sur ' + uniqDates().length + ' séance' + (uniqDates().length > 1 ? 's' : '') + '.</p></section>';
+  h += syncCard();
   h += '<section class="card"><h3>Exporter</h3>' +
     '<button class="btn primary" data-action="export-txt">📄 Exporter en fichier texte (.txt)</button>' +
     '<button class="btn" data-action="copy-txt">📋 Copier le texte</button>' +
@@ -752,7 +820,7 @@ function openLog(exId, date, back) {
   var h = sheetHead(e.name, (p ? p.name : '') + (e.group ? ' · ' + e.group : '') + ' · ' + fmtDate(ui.logDate));
   h += '<div class="unitbar">' + (e.type === 'corps' ? '🧍 <b>Poids du corps</b> : note seulement les répétitions.' :
     e.type === 'cardio' ? '🏃 <b>Vitesse (km/h)</b>, <b>durée</b> (2 = 2 min, 2:30 = 2 min 30 s) et <b>repos</b> en secondes, par intervalle.' :
-    '⚖️ Poids saisi : <b>' + esc(unitOf(e)) + '</b> (jamais le total).') + '</div>';
+    '⚖️ Poids <b>au total</b> : ' + totalHint(e) + '.') + '</div>';
   if (e.note) h += '<div class="note">' + esc(e.note) + '</div>';
   if (e.type !== 'corps' && e.values && e.values.length) {
     h += '<div class="chips"><span class="muted">Valeurs notées (touche pour remplir) :</span>' + e.values.map(function (v) {
@@ -823,7 +891,7 @@ function openDetail(id) {
     h += '<p class="muted">Pas encore de séance enregistrée : le graphique apparaîtra après ta première saisie.</p>';
   }
   h += '<button class="btn primary" data-action="open-log" data-id="' + e.id + '" data-from="detail" data-date="' + esc(todayISO()) + '">＋ Saisir une séance</button>';
-  h += '<button class="btn" data-action="edit-ex" data-id="' + e.id + '" data-from="detail">✎ Modifier l\u2019exercice</button>';
+  if (ui.tab !== 'saisie') h += '<button class="btn" data-action="edit-ex" data-id="' + e.id + '" data-from="detail">✎ Modifier l\u2019exercice</button>';
   if (st.logs.length) {
     h += '<h3 style="margin-top:14px">Historique</h3>';
     st.logs.slice().reverse().forEach(function (l) {
@@ -853,7 +921,7 @@ function openExForm(id, partId, back) {
   h += '<div id="f_wbox"><label class="field"><span>Poids de départ (kg, <span id="f_unit"></span>)</span><input type="text" inputmode="decimal" id="f_weight" value="' + (e.weight != null ? fmtN(e.weight) : '') + '" placeholder="laisser vide si plusieurs poids"></label>';
   h += '<details' + ((e.values && e.values.length) || e.startText ? ' open' : '') + '><summary>Plusieurs poids notés (facultatif)</summary>' +
     '<label class="field"><span>Valeurs rapides (séparées par des virgules)</span><input type="text" id="f_values" value="' + esc((e.values || []).map(fmtN).join(', ')) + '" placeholder="ex. 60, 45"></label>' +
-    '<label class="field"><span>Texte libre</span><input type="text" id="f_text" value="' + esc(e.startText || '') + '" placeholder="ex. 60 kg puis 45 kg par côté"></label></details></div>';
+    '<label class="field"><span>Texte libre</span><input type="text" id="f_text" value="' + esc(e.startText || '') + '" placeholder="ex. 120 kg puis 90 kg au total"></label></details></div>';
   h += '<label class="field"><span>Parcours (facultatif)</span><input type="text" id="f_group" list="f_groups" value="' + esc(e.group) + '" placeholder="ex. Biceps avec haltères">' +
     '<datalist id="f_groups">' + Object.keys(groups).map(function (g) { return '<option value="' + esc(g) + '">'; }).join('') + '</datalist></label>';
   h += '<label class="field"><span>Note / réglages (facultatif)</span><input type="text" id="f_note" value="' + esc(e.note) + '"></label>';
@@ -968,7 +1036,7 @@ function buildTxt() {
   var L = [], now = new Date();
   L.push('SUIVI DE MUSCULATION');
   L.push('Export du ' + fmtDate(todayISO()) + ' à ' + pad(now.getHours()) + ':' + pad(now.getMinutes()));
-  L.push('Poids : par haltère pour les haltères, par côté pour les barres et machines (valeurs non converties).');
+  L.push('Poids : poids total (les deux haltères additionnés, ou les deux côtés additionnés pour les barres et machines).');
   L.push('Séances classées de la plus récente à la plus ancienne.');
   L.push('');
   var dates = uniqDates();
@@ -1048,6 +1116,177 @@ function importJSON(file) {
   $('#importFile').value = '';
 }
 
+/* ---------- Sauvegarde automatique vers un dépôt GitHub PRIVÉ ---------- */
+var SYNC_KEY = 'suivi-muscu-sync-v1';   // stocké à part : le jeton n\u2019est JAMAIS dans les exports
+var syncing = false, syncRev = 0, syncTimer = null;
+function loadSync() { try { sync = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null'); } catch (e) { sync = null; } }
+function saveSync() { try { if (sync) localStorage.setItem(SYNC_KEY, JSON.stringify(sync)); else localStorage.removeItem(SYNC_KEY); } catch (e) {} }
+function b64(str) {
+  var bytes = new TextEncoder().encode(str), bin = '';
+  for (var i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+function gh(cfg, path, opts) {
+  opts = opts || {};
+  var headers = { 'Accept': 'application/vnd.github+json', 'Authorization': 'Bearer ' + cfg.token };
+  Object.keys(opts.headers || {}).forEach(function (k) { headers[k] = opts.headers[k]; });
+  return fetch('https://api.github.com' + path, { method: opts.method || 'GET', headers: headers, body: opts.body });
+}
+function ghError(r, j) {
+  if (r.status === 401) return 'Jeton refusé ou expiré : crée-en un nouveau';
+  if (r.status === 403 || r.status === 404) return 'Accès refusé : vérifie le nom du dépôt et les droits du jeton';
+  return (j && j.message) || ('Erreur ' + r.status);
+}
+function getSha(path) {
+  return gh(sync, '/repos/' + sync.repo + '/contents/' + path).then(function (r) {
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error(ghError(r));
+    return r.json().then(function (j) { return j.sha; });
+  });
+}
+function putFile(path, text, shaKey) {
+  function attempt(retry) {
+    var body = { message: 'Sauvegarde auto ' + new Date().toISOString(), content: b64(text) };
+    if (sync[shaKey]) body.sha = sync[shaKey];
+    return gh(sync, '/repos/' + sync.repo + '/contents/' + path, { method: 'PUT', body: JSON.stringify(body) }).then(function (r) {
+      if (r.ok) return r.json().then(function (j) { sync[shaKey] = j.content && j.content.sha; });
+      if ((r.status === 409 || r.status === 422) && !retry) {
+        return getSha(path).then(function (sha) { sync[shaKey] = sha; return attempt(true); });
+      }
+      return r.json().catch(function () { return {}; }).then(function (j) { throw new Error(ghError(r, j)); });
+    });
+  }
+  return attempt(false);
+}
+function scheduleSync(delay) {
+  if (!sync) return;
+  syncRev++; sync.dirty = true; saveSync();
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(doSync, delay == null ? 4000 : delay);
+}
+function doSync() {
+  if (!sync) return Promise.resolve();
+  if (syncing) return Promise.resolve();
+  clearTimeout(syncTimer);
+  // Garde-fou : des données vides (réinstallation, fichier illisible) n'écrasent jamais une sauvegarde déjà envoyée.
+  if (sync.lastOk && !S.logs.length && !S.weights.length) { sync.dirty = false; saveSync(); return Promise.resolve(); }
+  syncing = true;
+  var rev = syncRev, json = JSON.stringify(S, null, 2), txt = buildTxt();
+  return putFile('sauvegarde-musculation.json', json, 'shaJson')
+    .then(function () { return putFile('suivi-musculation-lisible.txt', txt, 'shaTxt').catch(function () {}); })
+    .then(function () { sync.lastOk = Date.now(); sync.error = ''; sync.dirty = rev !== syncRev; })
+    .catch(function (e) { sync.error = navigator.onLine === false ? 'Pas de connexion : nouvel essai dès le retour du réseau' : ((e && e.message) || 'Échec de l\u2019envoi'); })
+    .then(function () {
+      syncing = false; saveSync();
+      if (sync.dirty && !sync.error) scheduleSync(800);
+      var ae = document.activeElement;
+      var typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && $('#view').contains(ae);
+      if ((ui.tab === 'data' || ui.tab === 'home') && !typing) render();
+    });
+}
+function fmtDateTime(ms) {
+  var d = new Date(ms);
+  return pad(d.getDate()) + '/' + pad(d.getMonth() + 1) + '/' + d.getFullYear() + ' à ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+function syncCard() {
+  var h = '<section class="card"><h3>☁️ Sauvegarde automatique</h3>';
+  if (!sync) {
+    return h + '<p>Chaque saisie est envoyée toute seule dans un dépôt <b>privé</b> de ton compte GitHub. Tu ne fais rien après la configuration.</p>' +
+      '<button class="btn primary" data-action="sync-setup">Configurer (une seule fois)</button></section>';
+  }
+  h += '<p>Dépôt : <b>' + esc(sync.repo) + '</b></p>';
+  if (sync.error) h += '<div class="warn">⚠️ ' + esc(sync.error) + '</div>';
+  else if (sync.dirty) h += '<p class="muted">⏳ En attente d\u2019envoi…</p>';
+  else h += '<p class="okline">✅ Tout est sauvegardé</p>';
+  h += '<p class="muted">' + (sync.lastOk ? 'Dernier envoi : ' + fmtDateTime(sync.lastOk) : 'Aucun envoi réussi pour l\u2019instant') + '</p>' +
+    '<button class="btn" data-action="sync-now">🔄 Sauvegarder maintenant</button>' +
+    '<button class="btn" data-action="sync-restore">⬇️ Restaurer depuis GitHub</button>' +
+    '<button class="btn" data-action="sync-setup">🔑 Changer le dépôt ou le jeton</button>' +
+    '<button class="btn danger" data-action="sync-off">Arrêter la sauvegarde automatique</button></section>';
+  return h;
+}
+function openSyncSetup() {
+  ui.back = null;
+  var h = sheetHead('Sauvegarde automatique');
+  h += '<ol class="steps">' +
+    '<li>Sur <b>github.com</b>, crée un nouveau dépôt <b>privé</b> (Private), par exemple « muscu-donnees ».</li>' +
+    '<li>Va dans ta photo de profil → <b>Settings</b> → tout en bas <b>Developer settings</b> → <b>Personal access tokens</b> → <b>Fine-grained tokens</b> → <b>Generate new token</b>.</li>' +
+    '<li>Nom : « muscu ». Expiration : <b>1 an</b>. <b>Repository access</b> : « Only select repositories », puis choisis ton dépôt.</li>' +
+    '<li><b>Permissions</b> → Repository permissions → <b>Contents</b> : « Read and write ». Puis <b>Generate token</b>.</li>' +
+    '<li>Copie le jeton (il commence par <code>github_pat_</code>) et colle-le ci-dessous.</li></ol>';
+  h += '<label class="field"><span>Dépôt (pseudo/nom)</span><input type="text" id="sy_repo" autocapitalize="off" autocorrect="off" placeholder="ton-pseudo/muscu-donnees" value="' + esc(sync ? sync.repo : '') + '"></label>';
+  h += '<label class="field"><span>Jeton</span><input type="password" id="sy_token" autocomplete="off" autocapitalize="off" placeholder="github_pat_…"></label>';
+  h += '<p class="muted">Le jeton reste uniquement sur cet iPhone. Il n\u2019est jamais inclus dans tes exports.</p>';
+  h += '<button class="btn primary" data-action="sync-connect">Connecter et tester</button>';
+  openSheet(h);
+}
+function connectSync(repo, token) {
+  repo = String(repo || '').trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, '');
+  token = String(token || '').trim();
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { toast('Écris le dépôt ainsi : pseudo/nom-du-depot'); return Promise.resolve(); }
+  if (!token) { toast('Colle ton jeton'); return Promise.resolve(); }
+  var cfg = { repo: repo, token: token };
+  toast('Test de la connexion…');
+  return gh(cfg, '/repos/' + repo).then(function (r) {
+    if (!r.ok) return r.json().catch(function () { return {}; }).then(function (j) { throw new Error(ghError(r, j)); });
+    return r.json();
+  }).then(function (j) {
+    if (!j.private) throw new Error('Ce dépôt est PUBLIC : crée un dépôt privé pour protéger tes données');
+    if (j.permissions && !j.permissions.push) throw new Error('Le jeton doit avoir le droit « Contents : Read and write »');
+    return gh(cfg, '/repos/' + repo + '/contents/sauvegarde-musculation.json').then(function (r) {
+      if (r.status === 404) return null;
+      if (!r.ok) throw new Error(ghError(r));
+      return r.json();
+    });
+  }).then(function (remote) {
+    sync = { repo: repo, token: token, shaJson: remote ? remote.sha : null, shaTxt: null, lastOk: 0, error: '', dirty: true };
+    saveSync(); closeSheet();
+    if (remote && confirm('Une sauvegarde existe déjà dans ce dépôt.\n\nOK = la restaurer dans l\u2019app (remplace les données de l\u2019app)\nAnnuler = la remplacer par les données de l\u2019app')) {
+      return restoreFromRemote(true);
+    }
+    toast('Connecté ✓ premier envoi…');
+    scheduleSync(300);
+    render();
+  }).catch(function (e) { toast('⚠️ ' + ((e && e.message) || 'Connexion impossible')); });
+}
+function restoreFromRemote(skipConfirm) {
+  if (!sync) return Promise.resolve();
+  toast('Récupération…');
+  return gh(sync, '/repos/' + sync.repo + '/contents/sauvegarde-musculation.json', { headers: { Accept: 'application/vnd.github.raw+json' } }).then(function (r) {
+    if (r.status === 404) throw new Error('Aucune sauvegarde trouvée dans le dépôt');
+    if (!r.ok) throw new Error(ghError(r));
+    return r.text();
+  }).then(function (t) {
+    var o = JSON.parse(t);
+    if (!o || !Array.isArray(o.parts) || !Array.isArray(o.exercises) || !Array.isArray(o.logs)) throw new Error('Sauvegarde illisible');
+    if (!skipConfirm && !confirm('Remplacer toutes les données de l\u2019app par la sauvegarde GitHub (' + o.logs.length + ' enregistrements) ?')) return;
+    S = normalize(o); ui.partId = null; save(); render(); toast('Données restaurées ✓');
+  }).catch(function (e) { toast('⚠️ ' + ((e && e.message) || 'Restauration impossible')); });
+}
+document.addEventListener('visibilitychange', function () {
+  if (!sync || !sync.dirty) return;
+  if (document.visibilityState === 'hidden') { clearTimeout(syncTimer); doSync(); }
+  else scheduleSync(500);
+});
+window.addEventListener('online', function () { if (sync && sync.dirty) scheduleSync(500); });
+
+/* ---------- Animation d\u2019ouverture : un biceps qui se contracte ---------- */
+function splash() {
+  try { if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return; } catch (e) {}
+  var d = document.createElement('div');
+  d.id = 'splash';
+  d.innerHTML = '<div class="flex-emoji" aria-hidden="true">💪</div>' +
+    '<div class="splash-t">MUSCU</div>';
+  document.body.appendChild(d);
+  function end() {
+    if (!d.parentNode) return;
+    d.classList.add('out');
+    setTimeout(function () { if (d.parentNode) d.parentNode.removeChild(d); }, 350);
+  }
+  d.addEventListener('click', end);
+  setTimeout(end, 2700);
+}
+
 /* ---------- Événements ---------- */
 document.addEventListener('click', function (ev) {
   var el = ev.target.closest ? ev.target.closest('[data-action]') : null;
@@ -1062,6 +1301,13 @@ document.addEventListener('click', function (ev) {
     case 'toggle-sesspart': ui.openSessPart[id] = !ui.openSessPart[id]; render(); break;
     case 'go-part': ui.partId = id; ui.date = todayISO(); ui.tab = 'saisie'; render(false); break;
     case 'open-weight': openWeight(); break;
+    case 'sync-setup': openSyncSetup(); break;
+    case 'sync-connect': connectSync($('#sy_repo').value, $('#sy_token').value); break;
+    case 'sync-now': toast('Envoi en cours…'); doSync(true); break;
+    case 'sync-restore': restoreFromRemote(false); break;
+    case 'sync-off':
+      if (confirm('Arrêter la sauvegarde automatique ? Les fichiers déjà présents sur GitHub ne sont pas supprimés.')) { sync = null; saveSync(); render(); toast('Sauvegarde automatique désactivée'); }
+      break;
     case 'save-weight': {
       var wd = $('#wDate').value, wv = parseN($('#wKg').value);
       if (!wd) { toast('Choisis une date'); break; }
@@ -1141,7 +1387,7 @@ document.addEventListener('click', function (ev) {
       render(); break;
     case 'import-json': $('#importFile').click(); break;
     case 'reset':
-      if (confirm('Effacer TOUTES tes séances et remettre la liste de départ ?') && confirm('Dernière confirmation : cette action est définitive.')) {
+      if (confirm('Effacer TOUTES tes séances et remettre la liste de départ ?') && confirm('Dernière confirmation : cette action est définitive.' + (sync ? '\n\nLa sauvegarde GitHub existante ne sera remplacée qu\u2019à ta prochaine saisie.' : ''))) {
         S = seed(); ui.partId = null; ui.open = {}; save(); render(); toast('Données réinitialisées');
       }
       break;
@@ -1178,8 +1424,11 @@ document.addEventListener('input', function (ev) {
   }).join('');
   var hb = $('#homeBtn'); if (hb && hb.parentNode) hb.parentNode.removeChild(hb);
 })();
+loadSync();
 load();
 render(false);
+splash();
+if (sync && sync.dirty) scheduleSync(1500);
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
 if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
   window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function () {}); });
@@ -1189,7 +1438,7 @@ if (window.__TEST__) {
   window.__TEST__.api = {
     get S() { return S; }, buildTxt: buildTxt, vSaisie: vSaisie, vExos: vExos, vProg: vProg, vData: vData,
     stats: stats, exsOf: exsOf, parts: parts, openLog: openLog, openDetail: openDetail, openExForm: openExForm,
-    vHome: vHome, vSessions: vSessions, vProgression: vProgression, setWeight: setWeight, suggestParts: suggestParts, parseDur: parseDur, setText: setText, readSets: readSets, setLines: setLines, chartSVG: chartSVG, setsHTML: setsHTML, normalize: normalize, toDetailMode: toDetailMode, ui: ui, uid: uid
+    vHome: vHome, vSessions: vSessions, topLow: topLow, bestGain: bestGain, bravoHTML: bravoHTML, doSync: doSync, connectSync: connectSync, getSync: function () { return sync; }, vProgression: vProgression, setWeight: setWeight, suggestParts: suggestParts, parseDur: parseDur, setText: setText, readSets: readSets, setLines: setLines, chartSVG: chartSVG, setsHTML: setsHTML, normalize: normalize, toDetailMode: toDetailMode, ui: ui, uid: uid
   };
 }
 })();
